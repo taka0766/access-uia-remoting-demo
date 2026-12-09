@@ -2,9 +2,7 @@ Option Compare Database
 Option Explicit
 
 Private Sub Form_Load()
-    MsgBox "The Access UI Automation demo is ready.", _
-           vbOKOnly Or vbInformation, _
-           "Access UI Automation Demo"
-
+    ' acDialog pauses this event until frmOkDialog is closed.
+    DoCmd.OpenForm "frmOkDialog", , , , , acDialog
     DoCmd.Quit acQuitSaveNone
 End Sub

@@ -9,7 +9,13 @@ param(
 
     # 起動元が結果ファイルを待つ最大秒数です。
     [ValidateRange(1, 600)]
-    [int] $TimeoutSeconds = 180
+    [int] $TimeoutSeconds = 180,
+
+    [ValidateRange(1, 600)]
+    [int] $DialogTimeoutSeconds = 120,
+
+    [ValidateRange(1, 600)]
+    [int] $ExitTimeoutSeconds = 30
 )
 
 # 予期しないPowerShellエラーを成功扱いにせず、呼び出し元へ伝えます。
@@ -24,14 +30,13 @@ $remoteResultPath = Join-Path (Join-Path (Join-Path $RemoteRoot 'logs') $runId) 
 $targetScriptPath = Join-Path $RemoteRoot 'click-access-ok.ps1'
 
 # 結果ファイルが作られない場合に、起動元が待ち続けないよう期限を設けます。
-$deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 $taskCreated = $false
 
 try {
     # WinRMセッションは非対話型なので、画面操作を行うターゲット処理は
     # 起動先ユーザーの対話型ログオンで動くタスクとして登録・開始します。
-    Invoke-Command -ComputerName $ComputerName -ErrorAction Stop -ScriptBlock {
-        param($TaskName, $ScriptPath, $RunId, $TimeoutSeconds)
+    $initialLastRunTime = Invoke-Command -ComputerName $ComputerName -ErrorAction Stop -ScriptBlock {
+        param($TaskName, $ScriptPath, $RunId, $DialogTimeoutSeconds, $ExitTimeoutSeconds)
 
         $ErrorActionPreference = 'Stop'
         # ファイルがない状態でタスクだけ登録するのを防ぎます。
@@ -42,30 +47,51 @@ try {
         # Remoting接続中のユーザーを対話型タスクの実行ユーザーにします。
         $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         $powershellExe = Join-Path $PSHOME 'powershell.exe'
-        $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -RunId "{1}"' -f $ScriptPath, $RunId
+        $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -RunId "{1}" -DialogTimeoutSeconds {2} -ExitTimeoutSeconds {3}' -f
+            $ScriptPath, $RunId, $DialogTimeoutSeconds, $ExitTimeoutSeconds
         $action = New-ScheduledTaskAction -Execute $powershellExe -Argument $arguments
         $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
 
         # ターゲット側のダイアログ待ちより少し長い上限をタスクにも設定します。
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSeconds + 60))
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (
+            New-TimeSpan -Seconds ($DialogTimeoutSeconds + $ExitTimeoutSeconds + 60)
+        )
 
         # RunIdごとの一時タスクを登録し、起動先デスクトップでターゲット処理を開始します。
         Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-        Start-ScheduledTask -TaskName $TaskName
-    } -ArgumentList $taskName, $targetScriptPath, $runId, $TimeoutSeconds
+        try {
+            $initialLastRunTime = (Get-ScheduledTaskInfo -TaskName $TaskName).LastRunTime
+            Start-ScheduledTask -TaskName $TaskName
+            $initialLastRunTime
+        }
+        catch {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Continue
+            throw
+        }
+    } -ArgumentList $taskName, $targetScriptPath, $runId, $DialogTimeoutSeconds, $ExitTimeoutSeconds
     $taskCreated = $true
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 
     # ターゲット側は完了時にresult.jsonを作るため、そのファイルを定期的に確認します。
     do {
-        $resultJson = Invoke-Command -ComputerName $ComputerName -ErrorAction Stop -ScriptBlock {
-            param($Path)
-            if (Test-Path -LiteralPath $Path -PathType Leaf) {
-                Get-Content -LiteralPath $Path -Raw
+        $taskStatus = Invoke-Command -ComputerName $ComputerName -ErrorAction Stop -ScriptBlock {
+            param($Path, $TaskName, $InitialLastRunTime)
+            $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
+            $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State.ToString()
+            $resultJson = $null
+            if (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction Stop) {
+                $resultJson = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
             }
-        } -ArgumentList $remoteResultPath
+            [pscustomobject]@{
+                State = $state
+                HasRun = $info.LastRunTime -ne $InitialLastRunTime
+                LastTaskResult = $info.LastTaskResult
+                ResultJson = $resultJson
+            }
+        } -ArgumentList $remoteResultPath, $taskName, $initialLastRunTime
 
-        if ($resultJson) {
-            $result = $resultJson | ConvertFrom-Json
+        if ($taskStatus.ResultJson) {
+            $result = $taskStatus.ResultJson | ConvertFrom-Json
             # 別実行の結果を誤って成功扱いしないよう、RunIdを照合します。
             if ($result.runId -ne $runId) {
                 throw "Received a result for an unexpected run ID: $($result.runId)"
@@ -78,8 +104,15 @@ try {
             return
         }
 
+        if ($taskStatus.HasRun -and $taskStatus.State -in 'Ready', 'Disabled') {
+            throw "Target task finished without writing $remoteResultPath on $ComputerName. LastTaskResult=$($taskStatus.LastTaskResult)."
+        }
+
         # タイムアウト時は、確認すべき起動先の結果ファイル位置をエラーに含めます。
         if ([DateTime]::UtcNow -ge $deadline) {
+            if (-not $taskStatus.HasRun -and $taskStatus.State -ne 'Running') {
+                throw "Target task did not start on $ComputerName within $TimeoutSeconds seconds. State=$($taskStatus.State), LastTaskResult=$($taskStatus.LastTaskResult)."
+            }
             throw "Timed out after $TimeoutSeconds seconds waiting for the target result. Check $remoteResultPath on $ComputerName."
         }
 
