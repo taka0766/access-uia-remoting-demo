@@ -40,6 +40,7 @@ $result = [ordered]@{
     computerName = $env:COMPUTERNAME
     accessPath = $AccessPath
     okClicked = $false
+    clickMethod = $null
     accessExited = $false
     processId = $null
     error = $null
@@ -117,16 +118,143 @@ try {
     # UI AutomationでAccessフォームとボタンを特定します。
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
-    if (-not ('AccessUiaDemo.MouseInput' -as [type])) {
+    if (-not ('AccessUiaDemo.ModalAccessibility' -as [type])) {
         # AccessのInvokePatternがClickイベントを起こさない環境があるため、
         # UIAで取得したボタン位置にWindowsの実マウス入力を送ります。
-        Add-Type -TypeDefinition @'
+        $references = @((Add-Type -AssemblyName Accessibility -PassThru | Select-Object -First 1).Assembly.Location)
+        $compilerOptions = @{}
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            $references += 'System.Runtime', 'System.Collections', 'System.Runtime.InteropServices'
+            # Accessibility.dllのSystem.Runtime参照は.NET Framework向けのバージョンです。
+            $compilerOptions.CompilerOptions = '/nowarn:1701'
+        }
+        Add-Type -ReferencedAssemblies $references @compilerOptions -TypeDefinition @'
 using System;
-using System.ComponentModel;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using Accessibility;
 
 namespace AccessUiaDemo {
-    public static class MouseInput {
+    public static class ModalAccessibility {
+        private const int Self = 0;
+        private const uint ClientObjectId = 0xFFFFFFFC;
+        private const int PushButtonRole = 0x2B;
+        private const int UnavailableInvisibleOrOffscreen = 0x00018001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Point {
+            public int X;
+            public int Y;
+        }
+
+        public sealed class Button {
+            public readonly int Left;
+            public readonly int Top;
+            public readonly int Width;
+            public readonly int Height;
+            public readonly bool IsClickable;
+
+            internal Button(IAccessible item, object child) {
+                int state = Convert.ToInt32(item.get_accState(child));
+                if ((state & UnavailableInvisibleOrOffscreen) != 0) {
+                    return;
+                }
+                item.accLocation(out Left, out Top, out Width, out Height, child);
+                IsClickable = Width > 0 && Height > 0;
+            }
+        }
+
+        [DllImport("oleacc.dll")]
+        private static extern int AccessibleObjectFromWindow(
+            IntPtr window, uint objectId, ref Guid interfaceId,
+            [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
+
+        [DllImport("oleacc.dll")]
+        private static extern int AccessibleChildren(
+            IAccessible parent, int firstChild, int childCount,
+            [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.Struct, SizeParamIndex = 2)] object[] children,
+            out int obtained);
+
+        [DllImport("oleacc.dll")]
+        private static extern int AccessibleObjectFromPoint(
+            Point point, [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible,
+            [MarshalAs(UnmanagedType.Struct)] out object child);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(Point point);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsChild(IntPtr parent, IntPtr window);
+
+        private static bool IsNamedButton(IAccessible item, object child, string name) {
+            object role = item.get_accRole(child);
+            return role is int && (int)role == PushButtonRole &&
+                String.Equals(item.get_accName(child), name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static Button[] FindButtons(IntPtr window, string name) {
+            Guid interfaceId = typeof(IAccessible).GUID;
+            IAccessible root;
+            Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(window, ClientObjectId, ref interfaceId, out root));
+            if (root == null) {
+                return new Button[0];
+            }
+
+            var matches = new List<Button>();
+            int remaining = 512;
+            FindChildren(root, name, matches, ref remaining, 0);
+            return matches.ToArray();
+        }
+
+        private static void FindChildren(IAccessible parent, string name, List<Button> matches,
+            ref int remaining, int depth) {
+            int count = parent.accChildCount;
+            if (count <= 0) {
+                return;
+            }
+            if (count > remaining || depth >= 16) {
+                throw new InvalidOperationException("Active Accessibility tree exceeded the search limit.");
+            }
+
+            var children = new object[count];
+            int obtained;
+            Marshal.ThrowExceptionForHR(AccessibleChildren(parent, 0, count, children, out obtained));
+            remaining -= obtained;
+            for (int index = 0; index < obtained; index++) {
+                object child = children[index];
+                var item = child as IAccessible;
+                if (item != null) {
+                    if (IsNamedButton(item, Self, name)) {
+                        matches.Add(new Button(item, Self));
+                    }
+                    FindChildren(item, name, matches, ref remaining, depth + 1);
+                }
+                else if (child is int && (int)child != Self && IsNamedButton(parent, child, name)) {
+                    matches.Add(new Button(parent, child));
+                }
+            }
+        }
+
+        public static bool IsButtonAtPoint(IntPtr dialog, string name, Button expected, int x, int y) {
+            var point = new Point { X = x, Y = y };
+            IntPtr window = WindowFromPoint(point);
+            if (window != dialog && !IsChild(dialog, window)) {
+                return false;
+            }
+
+            IAccessible item;
+            object child;
+            Marshal.ThrowExceptionForHR(AccessibleObjectFromPoint(point, out item, out child));
+            if (item == null || !(child is int) || !IsNamedButton(item, child, name)) {
+                return false;
+            }
+            var actual = new Button(item, child);
+            return actual.IsClickable && actual.Left == expected.Left && actual.Top == expected.Top &&
+                actual.Width == expected.Width && actual.Height == expected.Height;
+        }
+    }
+
+    public static class ModalMouseInput {
         [StructLayout(LayoutKind.Sequential)]
         private struct MouseInputData {
             public int X;
@@ -163,7 +291,7 @@ namespace AccessUiaDemo {
 
         public static void Click(int x, int y) {
             if (!SetCursorPos(x, y)) {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                throw new InvalidOperationException("SetCursorPos failed. Win32 error: " + Marshal.GetLastWin32Error());
             }
 
             var inputs = new InputData[2];
@@ -171,12 +299,13 @@ namespace AccessUiaDemo {
             inputs[1].Data.Mouse.Flags = 0x0004;
             var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(InputData)));
             if (sent != inputs.Length) {
+                int error = Marshal.GetLastWin32Error();
                 if (sent > 0) {
                     var release = new InputData[1];
                     release[0].Data.Mouse.Flags = 0x0004;
                     SendInput(1, release, Marshal.SizeOf(typeof(InputData)));
                 }
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                throw new InvalidOperationException("SendInput did not send both mouse events. Win32 error: " + error);
             }
         }
     }
@@ -200,6 +329,7 @@ namespace AccessUiaDemo {
     $lastScanLogTime = [DateTime]::MinValue
     $loggedUnsupportedButton = $false
     $previousControlSummary = $null
+    $previousAaSummary = $null
     $dialogTitle = 'Access UI Automation Demo'
     $dialogClassName = 'OFormPopup'
     $okButtonName = '詳細 セクション, OK'
@@ -267,7 +397,7 @@ namespace AccessUiaDemo {
 
             $summary = ($controlSummary | Sort-Object) -join '; '
             if ($summary -ne $previousControlSummary) {
-                Write-RunLog "Access modal form UIA controls: $summary; foreground=$([AccessUiaDemo.MouseInput]::GetForegroundWindow())."
+                Write-RunLog "Access modal form UIA controls: $summary; foreground=$([AccessUiaDemo.ModalMouseInput]::GetForegroundWindow())."
                 if ($candidates.Count -eq 0) {
                     $remaining = 60
                     foreach ($dialogElement in $dialogs.Values) {
@@ -276,23 +406,61 @@ namespace AccessUiaDemo {
                 }
                 $previousControlSummary = $summary
             }
+
+            if ($candidates.Count -eq 0 -and $dialogs.Count -gt 0) {
+                $aaSummary = @()
+                $aaSearchComplete = $true
+                foreach ($dialog in $dialogs.Values) {
+                    $handle = [IntPtr]$dialog.Current.NativeWindowHandle
+                    if ($handle -eq [IntPtr]::Zero) {
+                        $aaSearchComplete = $false
+                        $aaSummary += 'A matching form has no HWND'
+                        continue
+                    }
+                    try {
+                        $buttons = @([AccessUiaDemo.ModalAccessibility]::FindButtons($handle, $okButtonName))
+                        $aaSummary += "HWND=$handle matches=$($buttons.Count)"
+                        foreach ($button in $buttons) {
+                            $candidates += @{ AaButton = $button; Handle = $handle }
+                        }
+                    }
+                    catch [System.Runtime.InteropServices.COMException] {
+                        $aaSearchComplete = $false
+                        $aaSummary += "HWND=$handle error=$($_.Exception.GetBaseException().Message)"
+                    }
+                }
+                if (-not $aaSearchComplete) {
+                    $candidates = @()
+                }
+                $aaSummary = ($aaSummary | Sort-Object) -join '; '
+                if ($aaSummary -ne $previousAaSummary) {
+                    Write-RunLog "Active Accessibility scan: $aaSummary."
+                    $previousAaSummary = $aaSummary
+                }
+            }
+
             if ($candidates.Count -gt 1) {
                 throw "Found $($candidates.Count) matching OK buttons across Access modal forms."
             }
             if ($candidates.Count -eq 1) {
                 $okButton = $candidates[0].Button
+                $aaButton = $candidates[0].AaButton
                 $dialogHandle = $candidates[0].Handle
-                $button = $okButton.Current
-                $bounds = $button.BoundingRectangle
-                if (-not $button.IsEnabled) {
-                    if (-not $loggedUnsupportedButton) {
-                        Write-RunLog 'Matched the Access OK button, but it is disabled.'
-                        $loggedUnsupportedButton = $true
-                    }
+                $method = 'UI Automation'
+                if ($aaButton) {
+                    $method = 'Active Accessibility'
+                    $isClickable = $aaButton.IsClickable
                 }
-                elseif ($button.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) {
+                else {
+                    $button = $okButton.Current
+                    $bounds = $button.BoundingRectangle
+                    $isClickable = $button.IsEnabled -and -not $button.IsOffscreen -and
+                        -not $bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0
+                }
+
+                if (-not $isClickable) {
                     if (-not $loggedUnsupportedButton) {
-                        Write-RunLog 'Matched the Access OK button, but it has no usable on-screen bounds.'
+                        Write-RunLog "Matched the Access OK button through $method, but it is disabled or has no usable on-screen bounds."
                         $loggedUnsupportedButton = $true
                     }
                 }
@@ -301,38 +469,53 @@ namespace AccessUiaDemo {
                         throw 'The Access modal form has no native window handle to activate.'
                     }
 
-                    Write-RunLog "Found the Access form OK button through UI Automation: $($button.Name)"
-                    if (-not [AccessUiaDemo.MouseInput]::SetForegroundWindow($dialogHandle)) {
+                    Write-RunLog "Found the Access form OK button through ${method}: $okButtonName"
+                    if (-not [AccessUiaDemo.ModalMouseInput]::SetForegroundWindow($dialogHandle)) {
                         throw 'Could not bring the Access modal form to the foreground.'
                     }
                     Start-Sleep -Milliseconds 100
-                    if ([AccessUiaDemo.MouseInput]::GetForegroundWindow() -ne $dialogHandle) {
+                    if ([AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
                         throw 'The Access modal form did not become the foreground window.'
                     }
 
-                    $button = $okButton.Current
-                    $bounds = $button.BoundingRectangle
-                    if (-not $button.IsEnabled -or $button.IsOffscreen -or $bounds.IsEmpty -or
-                        $bounds.Width -le 0 -or $bounds.Height -le 0) {
-                        throw 'The Access OK button was no longer clickable after activating the form.'
+                    if ($aaButton) {
+                        $buttons = @([AccessUiaDemo.ModalAccessibility]::FindButtons($dialogHandle, $okButtonName))
+                        if ($buttons.Count -ne 1 -or -not $buttons[0].IsClickable) {
+                            throw 'Active Accessibility no longer resolves to one clickable OK button after activating the form.'
+                        }
+                        $aaButton = $buttons[0]
+                        $clickX = [int][Math]::Round($aaButton.Left + ($aaButton.Width / 2))
+                        $clickY = [int][Math]::Round($aaButton.Top + ($aaButton.Height / 2))
+                        $isTargetPoint = [AccessUiaDemo.ModalAccessibility]::IsButtonAtPoint(
+                            $dialogHandle, $okButtonName, $aaButton, $clickX, $clickY
+                        )
                     }
+                    else {
+                        $button = $okButton.Current
+                        $bounds = $button.BoundingRectangle
+                        if (-not $button.IsEnabled -or $button.IsOffscreen -or $bounds.IsEmpty -or
+                            $bounds.Width -le 0 -or $bounds.Height -le 0) {
+                            throw 'The Access OK button was no longer clickable after activating the form.'
+                        }
 
-                    # UIAの画面上の矩形から中央位置を計算するため、固定座標には依存しません。
-                    $clickX = [int][Math]::Round($bounds.X + ($bounds.Width / 2))
-                    $clickY = [int][Math]::Round($bounds.Y + ($bounds.Height / 2))
-                    $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($clickX, $clickY))
-                    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
-                    while ($hit -and $hit.Current.ProcessId -eq $accessProcess.Id -and -not $hit.Equals($okButton)) {
-                        $hit = $walker.GetParent($hit)
+                        $clickX = [int][Math]::Round($bounds.X + ($bounds.Width / 2))
+                        $clickY = [int][Math]::Round($bounds.Y + ($bounds.Height / 2))
+                        $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($clickX, $clickY))
+                        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+                        while ($hit -and $hit.Current.ProcessId -eq $accessProcess.Id -and -not $hit.Equals($okButton)) {
+                            $hit = $walker.GetParent($hit)
+                        }
+                        $isTargetPoint = $hit -and $hit.Equals($okButton)
                     }
-                    if (-not $hit -or -not $hit.Equals($okButton) -or
-                        [AccessUiaDemo.MouseInput]::GetForegroundWindow() -ne $dialogHandle) {
+                    if (-not $isTargetPoint -or
+                        [AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
                         throw 'The click point no longer resolves to the Access OK button in the foreground form.'
                     }
-                    [AccessUiaDemo.MouseInput]::Click($clickX, $clickY)
+                    [AccessUiaDemo.ModalMouseInput]::Click($clickX, $clickY)
                     $okClicked = $true
                     $result.okClicked = $true
-                    Write-RunLog "Sent a mouse click to the center of the UIA button bounds: x=$clickX, y=$clickY."
+                    $result.clickMethod = $method
+                    Write-RunLog "Sent a mouse click to the center of the $method button bounds: x=$clickX, y=$clickY."
                 }
             }
         }
@@ -346,7 +529,7 @@ namespace AccessUiaDemo {
 
         # 待ち時間中の状態を10秒ごとに記録し、どこで検出に失敗したか追えるようにします。
         if (([DateTime]::UtcNow - $lastScanLogTime).TotalSeconds -ge 10) {
-            Write-RunLog "UI Automation scan: processId=$($accessProcess.Id), windows=$matchingWindowCount, dialogs=$($dialogs.Count), OK buttons=$($candidates.Count)."
+            Write-RunLog "Button scan: processId=$($accessProcess.Id), windows=$matchingWindowCount, dialogs=$($dialogs.Count), OK buttons=$($candidates.Count)."
             $lastScanLogTime = [DateTime]::UtcNow
         }
 
@@ -357,7 +540,7 @@ namespace AccessUiaDemo {
     if (-not $okClicked) {
         Write-RunLog "Last completed UIA control snapshot: $previousControlSummary"
         # 期限までにボタンを押せなかった事実を結果に残します。
-        throw "Timed out after $DialogTimeoutSeconds seconds waiting for the UIA selector '$dialogClassName' / '$okButtonName'."
+        throw "Timed out after $DialogTimeoutSeconds seconds waiting for '$dialogClassName' / '$okButtonName' through UI Automation or Active Accessibility."
     }
 
     # 押下だけで成功にせず、Accessプロセスの終了も別途確認します。
