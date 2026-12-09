@@ -7,3 +7,7 @@ logs/
 
 # Machine-specific overrides
 *.local.ps1
+
+# codex backup files
+.codex-backups/
+
