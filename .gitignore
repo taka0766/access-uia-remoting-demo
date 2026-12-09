@@ -1,0 +1,9 @@
+# Access lock files
+*.laccdb
+*.ldb
+
+# Runtime logs and generated results
+logs/
+
+# Machine-specific overrides
+*.local.ps1
