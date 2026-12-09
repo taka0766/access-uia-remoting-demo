@@ -28,8 +28,6 @@ $logsPath = Join-Path $rootPath 'logs'
 $runPath = Join-Path $logsPath $RunId
 $resultPath = Join-Path $runPath 'result.json'
 $logPath = Join-Path $runPath 'target.log'
-$accessProcess = $null
-$okClicked = $false
 
 # 失敗を既定値にし、各処理の完了を確認できた時点で成功へ更新します。
 $result = [ordered]@{
@@ -57,13 +55,24 @@ function Write-RunLog {
     Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
 }
 
-function Get-ModalControls {
-    param([System.Windows.Automation.AutomationElement] $Dialog)
+function Get-UiaDescendants {
+    param([System.Windows.Automation.AutomationElement] $Element)
 
-    $Dialog.FindAll(
+    $Element.FindAll(
         [System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition
     )
+}
+
+function Get-ClickableUiaBounds {
+    param([System.Windows.Automation.AutomationElement] $Element)
+
+    $button = $Element.Current
+    $bounds = $button.BoundingRectangle
+    if ($button.IsEnabled -and -not $button.IsOffscreen -and
+        -not $bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+        $bounds
+    }
 }
 
 function Write-RawControlTree {
@@ -119,8 +128,7 @@ try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
     if (-not ('AccessUiaDemo.ModalAccessibility' -as [type])) {
-        # AccessのInvokePatternがClickイベントを起こさない環境があるため、
-        # UIAで取得したボタン位置にWindowsの実マウス入力を送ります。
+        # UIAまたはAAで取得したボタン位置にマウス入力を送ります。
         $references = @((Add-Type -AssemblyName Accessibility -PassThru | Select-Object -First 1).Assembly.Location)
         $compilerOptions = @{}
         if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -352,20 +360,20 @@ namespace AccessUiaDemo {
         $controlSummary = @()
         try {
             foreach ($window in $windows) {
-                if ($window.Current.ProcessId -ne $accessProcess.Id) {
+                $windowCurrent = $window.Current
+                if ($windowCurrent.ProcessId -ne $accessProcess.Id) {
                     # Access以外のウィンドウにある同名ボタンを誤操作しないよう除外します。
                     continue
                 }
 
                 $matchingWindowCount++
-                $windowCurrent = $window.Current
                 if ($windowCurrent.ControlType -eq [System.Windows.Automation.ControlType]::Window -and
                     $windowCurrent.Name -eq $dialogTitle -and
                     $windowCurrent.ClassName -eq $dialogClassName) {
                     $dialogs[($window.GetRuntimeId() -join ',')] = $window
                     continue
                 }
-                foreach ($item in (Get-ModalControls $window)) {
+                foreach ($item in (Get-UiaDescendants $window)) {
                     $current = $item.Current
                     if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Window -and
                         $current.Name -eq $dialogTitle -and
@@ -383,7 +391,7 @@ namespace AccessUiaDemo {
                 }
 
                 $controlSummary += "Dialog HWND=$dialogHandle"
-                foreach ($item in (Get-ModalControls $dialogElement)) {
+                foreach ($item in (Get-UiaDescendants $dialogElement)) {
                     $current = $item.Current
                     $controlSummary += '{0} Name="{1}" AutomationId="{2}" ClassName="{3}" PID={4}' -f
                         $current.ControlType.ProgrammaticName, $current.Name, $current.AutomationId, $current.ClassName, $current.ProcessId
@@ -452,10 +460,7 @@ namespace AccessUiaDemo {
                     $isClickable = $aaButton.IsClickable
                 }
                 else {
-                    $button = $okButton.Current
-                    $bounds = $button.BoundingRectangle
-                    $isClickable = $button.IsEnabled -and -not $button.IsOffscreen -and
-                        -not $bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0
+                    $isClickable = $null -ne (Get-ClickableUiaBounds $okButton)
                 }
 
                 if (-not $isClickable) {
@@ -484,22 +489,28 @@ namespace AccessUiaDemo {
                             throw 'Active Accessibility no longer resolves to one clickable OK button after activating the form.'
                         }
                         $aaButton = $buttons[0]
-                        $clickX = [int][Math]::Round($aaButton.Left + ($aaButton.Width / 2))
-                        $clickY = [int][Math]::Round($aaButton.Top + ($aaButton.Height / 2))
+                        $bounds = @{
+                            X = $aaButton.Left
+                            Y = $aaButton.Top
+                            Width = $aaButton.Width
+                            Height = $aaButton.Height
+                        }
+                    }
+                    else {
+                        $bounds = Get-ClickableUiaBounds $okButton
+                        if ($null -eq $bounds) {
+                            throw 'The Access OK button was no longer clickable after activating the form.'
+                        }
+                    }
+
+                    $clickX = [int][Math]::Round($bounds.X + ($bounds.Width / 2))
+                    $clickY = [int][Math]::Round($bounds.Y + ($bounds.Height / 2))
+                    if ($aaButton) {
                         $isTargetPoint = [AccessUiaDemo.ModalAccessibility]::IsButtonAtPoint(
                             $dialogHandle, $okButtonName, $aaButton, $clickX, $clickY
                         )
                     }
                     else {
-                        $button = $okButton.Current
-                        $bounds = $button.BoundingRectangle
-                        if (-not $button.IsEnabled -or $button.IsOffscreen -or $bounds.IsEmpty -or
-                            $bounds.Width -le 0 -or $bounds.Height -le 0) {
-                            throw 'The Access OK button was no longer clickable after activating the form.'
-                        }
-
-                        $clickX = [int][Math]::Round($bounds.X + ($bounds.Width / 2))
-                        $clickY = [int][Math]::Round($bounds.Y + ($bounds.Height / 2))
                         $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($clickX, $clickY))
                         $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
                         while ($hit -and $hit.Current.ProcessId -eq $accessProcess.Id -and -not $hit.Equals($okButton)) {
@@ -512,7 +523,6 @@ namespace AccessUiaDemo {
                         throw 'The click point no longer resolves to the Access OK button in the foreground form.'
                     }
                     [AccessUiaDemo.ModalMouseInput]::Click($clickX, $clickY)
-                    $okClicked = $true
                     $result.okClicked = $true
                     $result.clickMethod = $method
                     Write-RunLog "Sent a mouse click to the center of the $method button bounds: x=$clickX, y=$clickY."
@@ -523,7 +533,7 @@ namespace AccessUiaDemo {
             Write-RunLog 'A UIA element disappeared during the scan; retrying.'
         }
 
-        if ($okClicked) {
+        if ($result.okClicked) {
             break
         }
 
@@ -537,7 +547,7 @@ namespace AccessUiaDemo {
         Start-Sleep -Milliseconds 500
     }
 
-    if (-not $okClicked) {
+    if (-not $result.okClicked) {
         Write-RunLog "Last completed UIA control snapshot: $previousControlSummary"
         # 期限までにボタンを押せなかった事実を結果に残します。
         throw "Timed out after $DialogTimeoutSeconds seconds waiting for '$dialogClassName' / '$okButtonName' through UI Automation or Active Accessibility."
