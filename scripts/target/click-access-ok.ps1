@@ -45,7 +45,7 @@ $result = [ordered]@{
 }
 
 # 実行IDごとのフォルダーを先に作り、開始時点から診断情報を記録できるようにします。
-New-Item -ItemType Directory -Path $runPath -Force | Out-Null
+New-Item -ItemType Directory -Path $runPath | Out-Null
 
 function Write-RunLog {
     param([Parameter(Mandatory = $true)][string] $Message)
@@ -297,6 +297,23 @@ namespace AccessUiaDemo {
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint count, InputData[] inputs, int size);
 
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetThreadDesktop(uint thread);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetUserObjectInformation(IntPtr handle, int index,
+            System.Text.StringBuilder name, int size, out int needed);
+
+        public static string DesktopName() {
+            var name = new System.Text.StringBuilder(256);
+            int needed;
+            return GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2,
+                name, name.Capacity * 2, out needed) ? name.ToString() : "unknown";
+        }
+
         public static void Click(int x, int y) {
             if (!SetCursorPos(x, y)) {
                 throw new InvalidOperationException("SetCursorPos failed. Win32 error: " + Marshal.GetLastWin32Error());
@@ -328,9 +345,17 @@ namespace AccessUiaDemo {
     $databaseHash = (Get-FileHash -LiteralPath $AccessPath).Hash
     $accessVersion = (Get-Item -LiteralPath $accessExecutable).VersionInfo.FileVersion
     Write-RunLog "Environment: user=$identity, session=$sessionId, Access=$accessVersion, script SHA256=$scriptHash, database SHA256=$databaseHash."
+    $explorerSessions = (Get-Process explorer -ErrorAction SilentlyContinue | Select-Object -ExpandProperty SessionId -Unique) -join ','
+    Write-RunLog "PowerShell PID=$PID session=$sessionId desktop=$([AccessUiaDemo.ModalMouseInput]::DesktopName()); Explorer sessions=$explorerSessions."
+    try {
+        $task = Get-ScheduledTask -TaskName "AccessUiaDemo-$RunId" -ErrorAction Stop
+        Write-RunLog "Task: user=$($task.Principal.UserId), logon=$($task.Principal.LogonType), level=$($task.Principal.RunLevel)."
+    } catch {
+        Write-RunLog "Task details unavailable (direct run or query failed): $_"
+    }
     $accessProcess = Start-Process -FilePath $accessExecutable -ArgumentList @("`"$AccessPath`"") -PassThru
     $result.processId = $accessProcess.Id
-    Write-RunLog "Access process ID: $($accessProcess.Id)"
+    Write-RunLog "Access process ID: $($accessProcess.Id), session=$($accessProcess.SessionId)"
 
     # ダイアログ表示を待つ期限を設定し、起動失敗時に無期限待ちしないようにします。
     $deadline = [DateTime]::UtcNow.AddSeconds($DialogTimeoutSeconds)
@@ -342,6 +367,7 @@ namespace AccessUiaDemo {
     $dialogClassName = 'OFormPopup'
     $okButtonName = '詳細 セクション, OK'
 
+    $waitingForForeground = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         $accessProcess.Refresh()
         if ($accessProcess.HasExited) {
@@ -474,15 +500,24 @@ namespace AccessUiaDemo {
                         throw 'The Access modal form has no native window handle to activate.'
                     }
 
-                    Write-RunLog "Found the Access form OK button through ${method}: $okButtonName"
-                    if (-not [AccessUiaDemo.ModalMouseInput]::SetForegroundWindow($dialogHandle)) {
-                        throw 'Could not bring the Access modal form to the foreground.'
-                    }
-                    Start-Sleep -Milliseconds 100
+                    # 前面化の戻り値だけで判断せず、実際の前面ウィンドウを確認する。
                     if ([AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
-                        throw 'The Access modal form did not become the foreground window.'
+                        [void][AccessUiaDemo.ModalMouseInput]::SetForegroundWindow($dialogHandle)
+                        Start-Sleep -Milliseconds 150
                     }
-
+                    $front = [AccessUiaDemo.ModalMouseInput]::GetForegroundWindow()
+                    if ($front -ne $dialogHandle) {
+                        if (-not $waitingForForeground -or $lastForeground -ne $front) {
+                            $owner = (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -eq $front } | Select-Object -First 1).ProcessName
+                            Write-RunLog "OK found; waiting for Access foreground. dialog=$dialogHandle foreground=$front process=$owner. Select the Access dialog to continue."
+                            $lastForeground = $front
+                        }
+                        $waitingForForeground = $true
+                        Start-Sleep -Milliseconds 850
+                        continue
+                    }
+                    $waitingForForeground = $false
+                    Write-RunLog "Found the Access form OK button through ${method}: $okButtonName"
                     if ($aaButton) {
                         $buttons = @([AccessUiaDemo.ModalAccessibility]::FindButtons($dialogHandle, $okButtonName))
                         if ($buttons.Count -ne 1 -or -not $buttons[0].IsClickable) {
@@ -549,6 +584,9 @@ namespace AccessUiaDemo {
 
     if (-not $result.okClicked) {
         Write-RunLog "Last completed UIA control snapshot: $previousControlSummary"
+        if ($waitingForForeground) {
+            throw "OK found but Access did not reach foreground within $DialogTimeoutSeconds seconds. No click sent."
+        }
         # 期限までにボタンを押せなかった事実を結果に残します。
         throw "Timed out after $DialogTimeoutSeconds seconds waiting for '$dialogClassName' / '$okButtonName' through UI Automation or Active Accessibility."
     }

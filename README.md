@@ -33,7 +33,21 @@ access-uia-remoting-demo/
 
 このサンプルは、Accessのフォームとして作ったモーダル画面を対象にします。クリック位置はUIAまたはActive Accessibilityから毎回取得します。どちらの方式でも対象ボタンを取得できない場合は、診断ログとタイムアウト結果を出します。起動先PCの対話型デスクトップが利用可能である必要があります。
 
-## ローカルでの動作確認
+## 1台でタスクスケジューラ経由の動作を確認する
+
+起動先の配置手順に従い、`C:\AccessUiaDemo` にデータベースとターゲットスクリプトを置きます。既存のデータベースを使う場合は上書きせず、`scripts/source/invoke-access-uia-demo.ps1` も同じフォルダーにコピーします。WinRM の有効化は不要です。
+
+デスクトップにサインインしたユーザーで、Accessをすべて閉じ、画面ロックを解除して実行します。実行中はマウスを自動操作するので、操作せずに待ってください。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File C:\AccessUiaDemo\invoke-access-uia-demo.ps1 -Local
+```
+
+`-Local` はタスクの登録・監視・削除を手元のPCで行います。`-ComputerName` とは併用できません。タスクはリモート実行時と同じく `Interactive` で起動します。別の配置先は `-RemoteRoot` で指定できます。
+
+`C:\AccessUiaDemo\logs\<RunId>\target.log` でタスクのログオン方式、Explorer・PowerShell・AccessのセッションID、PowerShellのデスクトップ名、前面ウィンドウとボタンの探索結果を確認できます。過去のログを保護するため、使用済みのRunIdでターゲットを直接実行するとエラーになります。
+
+## ターゲット単体の動作確認
 
 起動先PCのサインイン中のデスクトップで、Accessをすべて閉じてから、リポジトリのルートで以下を実行します。
 

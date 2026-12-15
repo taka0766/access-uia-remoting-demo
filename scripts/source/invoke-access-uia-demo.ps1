@@ -1,8 +1,11 @@
-[CmdletBinding()]
+﻿[CmdletBinding(DefaultParameterSetName = 'Remote')]
 param(
     # 起動先PCを指定します。PowerShell Remotingで接続できる名前が必要です。
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Remote')]
     [string] $ComputerName,
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Local')]
+    [switch] $Local,
 
     # 起動先PCでデータベース、ターゲットスクリプト、ログを置くフォルダーです。
     [string] $RemoteRoot = 'C:\AccessUiaDemo',
@@ -21,6 +24,15 @@ param(
 # 予期しないPowerShellエラーを成功扱いにせず、呼び出し元へ伝えます。
 $ErrorActionPreference = 'Stop'
 
+# ComputerName を省略した Invoke-Command は現在のプロセスで実行する。
+$connection = @{}
+if ($PSCmdlet.ParameterSetName -eq 'Local') {
+    if (-not $Local) { throw 'Specify -Local or -ComputerName.' }
+    $ComputerName = $env:COMPUTERNAME
+} else {
+    $connection.ComputerName = $ComputerName
+}
+
 # 1回の実行を一意に識別し、タスク名と結果フォルダーの衝突を防ぎます。
 $runId = [Guid]::NewGuid().ToString()
 $taskName = "AccessUiaDemo-$runId"
@@ -35,7 +47,7 @@ $taskCreated = $false
 try {
     # WinRMセッションは非対話型なので、画面操作を行うターゲット処理は
     # 起動先ユーザーの対話型ログオンで動くタスクとして登録・開始します。
-    $initialLastRunTime = Invoke-Command -ComputerName $ComputerName -ErrorAction Stop -ScriptBlock {
+    $initialLastRunTime = Invoke-Command @connection -ErrorAction Stop -ScriptBlock {
         param($TaskName, $ScriptPath, $RunId, $DialogTimeoutSeconds, $ExitTimeoutSeconds)
 
         $ErrorActionPreference = 'Stop'
@@ -46,7 +58,7 @@ try {
 
         # Remoting接続中のユーザーを対話型タスクの実行ユーザーにします。
         $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $powershellExe = Join-Path $PSHOME 'powershell.exe'
+        $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -RunId "{1}" -DialogTimeoutSeconds {2} -ExitTimeoutSeconds {3}' -f
             $ScriptPath, $RunId, $DialogTimeoutSeconds, $ExitTimeoutSeconds
         $action = New-ScheduledTaskAction -Execute $powershellExe -Argument $arguments
@@ -74,7 +86,7 @@ try {
 
     # ターゲット側は完了時にresult.jsonを作るため、そのファイルを定期的に確認します。
     do {
-        $taskStatus = Invoke-Command -ComputerName $ComputerName -ErrorAction Stop -ScriptBlock {
+        $taskStatus = Invoke-Command @connection -ErrorAction Stop -ScriptBlock {
             param($Path, $TaskName, $InitialLastRunTime)
             $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
             $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State.ToString()
@@ -123,7 +135,7 @@ try {
 finally {
     # 成否にかかわらず、一時タスクが残らないよう後片付けします。
     if ($taskCreated) {
-        Invoke-Command -ComputerName $ComputerName -ErrorAction Continue -ScriptBlock {
+        Invoke-Command @connection -ErrorAction Continue -ScriptBlock {
             param($TaskName)
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
         } -ArgumentList $taskName | Out-Null
