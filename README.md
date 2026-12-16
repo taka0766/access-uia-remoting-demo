@@ -1,6 +1,6 @@
 # Access UI Automation Remoting Demo
 
-別の Windows PC から PowerShell Remoting で起動先 PC の対話型タスクを開始し、Accessで作成したモーダルフォームのOKボタンをUI Automationで押し、Accessの終了結果を回収するサンプルです。
+別の Windows PC から PowerShell Remoting で起動先 PC の対話型タスクを開始し、Accessで作成したモーダルフォームで色を選択し、表示を確認してからOKを押し、Accessの終了結果を回収するサンプルです。
 
 ## 構成
 
@@ -26,9 +26,10 @@ access-uia-remoting-demo/
 1. Access起動時に`frmStartup.Form_Load`が実行されます。
 2. `frmStartup`は`frmOkDialog`を`acDialog`で開きます。モーダルフォームが閉じるまで`Form_Load`は待機します。
 3. ターゲットスクリプトはAccessのプロセスIDに加え、モーダルフォームのクラス`OFormPopup`・タイトルと、その配下にあるボタン名を照合します。これはUiPath側で確認したウィンドウ／ボタンのセレクターに合わせた検索です。
-4. OKボタンがUIAに公開されている場合は、UIAで取得したボタン矩形の中央に実マウス入力を送ります。座標は実行時に取得し、固定値としては持ちません。
-5. UIAで候補を取得できない場合は、同じフォームをActive Accessibilityで探索し、名前が一致する押しボタンを探します。候補が一つに決まれば、その矩形の中央が対象ボタンに当たることを確認してからクリックします。どちらでも候補を取得できない場合は、タイムアウトまで再探索します。
-6. `cmdOK_Click`がモーダルフォームを閉じると`Form_Load`に制御が戻り、Accessが終了します。
+4. OKボタンを特定し、フォームが前面にあることを確認したら、初期フォーカスのコンボボックス `cboColor`（Red / Green / Blue）を F4 で開き、↓ → ↓ で2番目の `Green` を選び、Tab で確定します。文字キーの入力は無効です。リスト外の値を貼り付けても確定時に取り消します。フォームのタイトルに `Access UI Automation Demo - Selected: Green` と表示されたことをUI Automationで確認できた場合だけクリックします。未選択のままOKを押してもフォームは閉じません。
+5. OKボタンがUIAに公開されている場合は、UIAで取得したボタン矩形の中央に実マウス入力を送ります。座標は実行時に取得し、固定値としては持ちません。
+6. UIAで候補を取得できない場合は、同じフォームをActive Accessibilityで探索し、名前が一致する押しボタンを探します。候補が一つに決まれば、その矩形の中央が対象ボタンに当たることを確認してからクリックします。どちらでも候補を取得できない場合は、タイムアウトまで再探索します。
+7. `cmdOK_Click`がモーダルフォームを閉じると`Form_Load`に制御が戻り、Accessが終了します。
 7. ターゲットスクリプトはAccessプロセスの終了を確認し、`result.json`を出力します。
 
 このサンプルは、Accessのフォームとして作ったモーダル画面を対象にします。クリック位置はUIAまたはActive Accessibilityから毎回取得します。どちらの方式でも対象ボタンを取得できない場合は、診断ログとタイムアウト結果を出します。起動先PCの対話型デスクトップが利用可能である必要があります。
@@ -101,7 +102,7 @@ C:\AccessUiaDemo\logs\<実行ID>\target.log
 C:\AccessUiaDemo\logs\<実行ID>\result.json
 ```
 
-`result.json`で`status`が`succeeded`、`okClicked`と`accessExited`がどちらも`true`であることを確認してください。`clickMethod`にはクリック対象の特定に使った方式が記録されます。`target.log`にはAccessのPID、検出したボタン、入力送信と終了の状態が記録されます。タイムアウトや失敗時は、同じRunIdのログと結果を確認してください。`.gitignore`により`logs/`とAccessのロックファイルはGit管理対象外です。
+`result.json`で`status`が`succeeded`、`selectedColor`が`Green`、`okClicked`と`accessExited`がどちらも`true`であることを確認してください。`clickMethod`にはクリック対象の特定に使った方式が記録されます。`target.log`にはAccessのPID、検出したボタン、入力送信と終了の状態が記録されます。タイムアウトや失敗時は、同じRunIdのログと結果を確認してください。`.gitignore`により`logs/`とAccessのロックファイルはGit管理対象外です。
 
 ## 注意事項
 

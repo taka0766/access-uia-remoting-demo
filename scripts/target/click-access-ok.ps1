@@ -37,6 +37,7 @@ $result = [ordered]@{
     completedAt = $null
     computerName = $env:COMPUTERNAME
     accessPath = $AccessPath
+    selectedColor = $null
     okClicked = $false
     clickMethod = $null
     accessExited = $false
@@ -197,7 +198,8 @@ namespace AccessUiaDemo {
         private static bool IsNamedButton(IAccessible item, object child, string name) {
             object role = item.get_accRole(child);
             return role is int && (int)role == PushButtonRole &&
-                String.Equals(item.get_accName(child), name, StringComparison.OrdinalIgnoreCase);
+                (String.Equals(item.get_accName(child), name, StringComparison.OrdinalIgnoreCase) ||
+                 item.get_accName(child) == "OK");
         }
 
         public static Button[] FindButtons(IntPtr window, string name) {
@@ -363,7 +365,10 @@ namespace AccessUiaDemo {
     $loggedUnsupportedButton = $false
     $previousControlSummary = $null
     $previousAaSummary = $null
-    $dialogTitle = 'Access UI Automation Demo'
+    Add-Type -AssemblyName System.Windows.Forms
+    $expectedColor = "Green"
+    $dialogTitle = "Access UI Automation Demo - Select color"
+    $selectedTitle = "Access UI Automation Demo - Selected: $expectedColor"
     $dialogClassName = 'OFormPopup'
     $okButtonName = '詳細 セクション, OK'
 
@@ -393,16 +398,14 @@ namespace AccessUiaDemo {
                 }
 
                 $matchingWindowCount++
-                if ($windowCurrent.ControlType -eq [System.Windows.Automation.ControlType]::Window -and
-                    $windowCurrent.Name -eq $dialogTitle -and
+                if ($windowCurrent.Name -eq $dialogTitle -and
                     $windowCurrent.ClassName -eq $dialogClassName) {
                     $dialogs[($window.GetRuntimeId() -join ',')] = $window
                     continue
                 }
                 foreach ($item in (Get-UiaDescendants $window)) {
                     $current = $item.Current
-                    if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Window -and
-                        $current.Name -eq $dialogTitle -and
+                    if ($current.Name -eq $dialogTitle -and
                         $current.ClassName -eq $dialogClassName -and
                         $current.ProcessId -eq $accessProcess.Id) {
                         $dialogs[($item.GetRuntimeId() -join ',')] = $item
@@ -422,7 +425,7 @@ namespace AccessUiaDemo {
                     $controlSummary += '{0} Name="{1}" AutomationId="{2}" ClassName="{3}" PID={4}' -f
                         $current.ControlType.ProgrammaticName, $current.Name, $current.AutomationId, $current.ClassName, $current.ProcessId
                     if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
-                        $current.Name -eq $okButtonName -and
+                        ($current.Name -eq $okButtonName -or $current.Name -eq "OK") -and
                         $current.ProcessId -eq $accessProcess.Id) {
                         $candidates += @{ Button = $item; Handle = $dialogHandle }
                     }
@@ -517,6 +520,27 @@ namespace AccessUiaDemo {
                         continue
                     }
                     $waitingForForeground = $false
+                    # 初期フォーカスの cboColor を展開し、先頭の Red から次の Green に移動する。
+                    $form = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
+                    if ($form.Current.Name -cne $dialogTitle -or $form.Current.ProcessId -ne $accessProcess.Id) {
+                        throw "Unexpected form before color selection."
+                    }
+                    [System.Windows.Forms.SendKeys]::SendWait("{F4}")
+                    Start-Sleep -Milliseconds 350
+                    if ([AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
+                        throw "Access lost focus while opening the color list."
+                    }
+                    [System.Windows.Forms.SendKeys]::SendWait("{DOWN 2}{TAB}")
+                    do {
+                        Start-Sleep -Milliseconds 100
+                        $title = $form.Current.Name
+                        if ($title -ceq $selectedTitle) { break }
+                    } while ([DateTime]::UtcNow -lt $deadline)
+                    if ($title -cne $selectedTitle -or $form.Current.IsOffscreen) {
+                        throw "Expected visible title [$selectedTitle], got [$title]. No click sent."
+                    }
+                    $result.selectedColor = $expectedColor
+                    Write-RunLog "Verified visible selection: $title"
                     Write-RunLog "Found the Access form OK button through ${method}: $okButtonName"
                     if ($aaButton) {
                         $buttons = @([AccessUiaDemo.ModalAccessibility]::FindButtons($dialogHandle, $okButtonName))
@@ -553,7 +577,7 @@ namespace AccessUiaDemo {
                         }
                         $isTargetPoint = $hit -and $hit.Equals($okButton)
                     }
-                    if (-not $isTargetPoint -or
+                    if (-not $isTargetPoint -or $form.Current.Name -cne $selectedTitle -or
                         [AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
                         throw 'The click point no longer resolves to the Access OK button in the foreground form.'
                     }
