@@ -202,21 +202,45 @@ namespace AccessUiaDemo {
                  item.get_accName(child) == "OK");
         }
 
+
         public static Button[] FindButtons(IntPtr window, string name) {
+            var matches = new List<Button>();
+            VisitControls(window, delegate(IAccessible item, object child) {
+                if (IsNamedButton(item, child, name)) matches.Add(new Button(item, child));
+            });
+            return matches.ToArray();
+        }
+
+        public static bool ColorHasFocus(IntPtr window) {
+            const int ComboBoxRole = 0x2E;
+            const int Focused = 0x4;
+            int matches = 0;
+            bool focused = false;
+            VisitControls(window, delegate(IAccessible item, object child) {
+                if (!ComboBoxRole.Equals(item.get_accRole(child))) return;
+                string name = item.get_accName(child) ?? "";
+                // Access may include a localized section prefix and an expanded/collapsed suffix.
+                if (Array.IndexOf(name.Split(' ', ','), "cboColor") < 0) return;
+                matches++;
+                int state = Convert.ToInt32(item.get_accState(child));
+                focused = (state & (UnavailableInvisibleOrOffscreen | Focused)) == Focused;
+            });
+            if (matches != 1) throw new InvalidOperationException("Expected one cboColor combo box, found " + matches);
+            return focused;
+        }
+
+        private static void VisitControls(IntPtr window, Action<IAccessible, object> visit) {
             Guid interfaceId = typeof(IAccessible).GUID;
             IAccessible root;
             Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(window, ClientObjectId, ref interfaceId, out root));
             if (root == null) {
-                return new Button[0];
+                throw new InvalidOperationException("Access form has no accessibility root.");
             }
-
-            var matches = new List<Button>();
             int remaining = 512;
-            FindChildren(root, name, matches, ref remaining, 0);
-            return matches.ToArray();
+            FindChildren(root, visit, ref remaining, 0);
         }
 
-        private static void FindChildren(IAccessible parent, string name, List<Button> matches,
+        private static void FindChildren(IAccessible parent, Action<IAccessible, object> visit,
             ref int remaining, int depth) {
             int count = parent.accChildCount;
             if (count <= 0) {
@@ -234,13 +258,11 @@ namespace AccessUiaDemo {
                 object child = children[index];
                 var item = child as IAccessible;
                 if (item != null) {
-                    if (IsNamedButton(item, Self, name)) {
-                        matches.Add(new Button(item, Self));
-                    }
-                    FindChildren(item, name, matches, ref remaining, depth + 1);
+                    visit(item, Self);
+                    FindChildren(item, visit, ref remaining, depth + 1);
                 }
-                else if (child is int && (int)child != Self && IsNamedButton(parent, child, name)) {
-                    matches.Add(new Button(parent, child));
+                else if (child is int && (int)child != Self) {
+                    visit(parent, child);
                 }
             }
         }
@@ -520,10 +542,24 @@ namespace AccessUiaDemo {
                         continue
                     }
                     $waitingForForeground = $false
-                    # 初期フォーカスの cboColor を展開し、先頭の Red から次の Green に移動する。
+                    # cboColor のフォーカスを確認してからプルダウンを開く。
                     $form = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
                     if ($form.Current.Name -cne $dialogTitle -or $form.Current.ProcessId -ne $accessProcess.Id) {
                         throw "Unexpected form before color selection."
+                    }
+                    $tabs = 0
+                    while (-not [AccessUiaDemo.ModalAccessibility]::ColorHasFocus($dialogHandle)) {
+                        if ($tabs -ge 10 -or [DateTime]::UtcNow -ge $deadline -or
+                            [AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
+                            throw "Could not focus cboColor in the foreground Access form."
+                        }
+                        [System.Windows.Forms.SendKeys]::SendWait("{TAB}")
+                        $tabs++
+                        Start-Sleep -Milliseconds 150
+                    }
+                    Write-RunLog "Verified focus on cboColor after $tabs Tab presses."
+                    if ([AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
+                        throw "Access lost focus before opening the color list."
                     }
                     [System.Windows.Forms.SendKeys]::SendWait("{F4}")
                     Start-Sleep -Milliseconds 350
