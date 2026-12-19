@@ -23,6 +23,19 @@ if (-not $AccessPath) {
     $AccessPath = Join-Path $rootPath 'AccessUiaDemo.accdb'
 }
 
+# Windows PowerShell 5.1 では Access の子要素が UIA に公開されない場合がある。
+# ログ作成前に同じスクリプトを PowerShell 7 へ引き継ぐ。
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    $pwsh = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
+    if (Test-Path -LiteralPath $pwsh -PathType Leaf) {
+        & $pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath `
+            -RunId $RunId -AccessPath $AccessPath `
+            -DialogTimeoutSeconds $DialogTimeoutSeconds -ExitTimeoutSeconds $ExitTimeoutSeconds
+        if ($LASTEXITCODE -ne 0) { throw "PowerShell 7 failed with exit code $LASTEXITCODE." }
+        return
+    }
+}
+
 # この実行専用のログ・結果ファイルの場所を決めます。
 $logsPath = Join-Path $rootPath 'logs'
 $runPath = Join-Path $logsPath $RunId
@@ -63,6 +76,24 @@ function Get-UiaDescendants {
         [System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition
     )
+}
+
+function Test-ColorHasFocus {
+    param([System.Windows.Automation.AutomationElement] $Dialog)
+
+    $combos = @(Get-UiaDescendants $Dialog | Where-Object {
+        $info = $_.Current
+        $info.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox -and
+            ($info.AutomationId -ceq "cboColor" -or $info.Name -cmatch "\bcboColor\b")
+    })
+    if ($combos.Count -ne 1) {
+        throw "UIA expected one cboColor combo box, found $($combos.Count)."
+    }
+    $color = $combos[0].Current
+    if (-not $color.IsEnabled -or $color.IsOffscreen) {
+        throw "UIA cboColor is disabled or offscreen."
+    }
+    return $color.HasKeyboardFocus
 }
 
 function Get-ClickableUiaBounds {
@@ -209,24 +240,6 @@ namespace AccessUiaDemo {
                 if (IsNamedButton(item, child, name)) matches.Add(new Button(item, child));
             });
             return matches.ToArray();
-        }
-
-        public static bool ColorHasFocus(IntPtr window) {
-            const int ComboBoxRole = 0x2E;
-            const int Focused = 0x4;
-            int matches = 0;
-            bool focused = false;
-            VisitControls(window, delegate(IAccessible item, object child) {
-                if (!ComboBoxRole.Equals(item.get_accRole(child))) return;
-                string name = item.get_accName(child) ?? "";
-                // Access may include a localized section prefix and an expanded/collapsed suffix.
-                if (Array.IndexOf(name.Split(' ', ','), "cboColor") < 0) return;
-                matches++;
-                int state = Convert.ToInt32(item.get_accState(child));
-                focused = (state & (UnavailableInvisibleOrOffscreen | Focused)) == Focused;
-            });
-            if (matches != 1) throw new InvalidOperationException("Expected one cboColor combo box, found " + matches);
-            return focused;
         }
 
         private static void VisitControls(IntPtr window, Action<IAccessible, object> visit) {
@@ -547,8 +560,13 @@ namespace AccessUiaDemo {
                     if ($form.Current.Name -cne $dialogTitle -or $form.Current.ProcessId -ne $accessProcess.Id) {
                         throw "Unexpected form before color selection."
                     }
+                    # FromHandle で取り直すと Access の子要素が見えない場合がある。
+                    $uiaDialog = @($dialogs.Values | Where-Object {
+                        [IntPtr]$_.Current.NativeWindowHandle -eq $dialogHandle
+                    })
+                    if ($uiaDialog.Count -ne 1) { throw "Cannot identify the UIA dialog." }
                     $tabs = 0
-                    while (-not [AccessUiaDemo.ModalAccessibility]::ColorHasFocus($dialogHandle)) {
+                    while (-not (Test-ColorHasFocus -Dialog $uiaDialog[0])) {
                         if ($tabs -ge 10 -or [DateTime]::UtcNow -ge $deadline -or
                             [AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
                             throw "Could not focus cboColor in the foreground Access form."
@@ -557,7 +575,7 @@ namespace AccessUiaDemo {
                         $tabs++
                         Start-Sleep -Milliseconds 150
                     }
-                    Write-RunLog "Verified focus on cboColor after $tabs Tab presses."
+                    Write-RunLog "Verified UIA focus on cboColor after $tabs Tab presses."
                     if ([AccessUiaDemo.ModalMouseInput]::GetForegroundWindow() -ne $dialogHandle) {
                         throw "Access lost focus before opening the color list."
                     }

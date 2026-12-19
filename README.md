@@ -26,7 +26,7 @@ access-uia-remoting-demo/
 1. Access起動時に`frmStartup.Form_Load`が実行されます。
 2. `frmStartup`は`frmOkDialog`を`acDialog`で開きます。モーダルフォームが閉じるまで`Form_Load`は待機します。
 3. ターゲットスクリプトはAccessのプロセスIDに加え、モーダルフォームのクラス`OFormPopup`・タイトルと、その配下にあるボタン名を照合します。これはUiPath側で確認したウィンドウ／ボタンのセレクターに合わせた検索です。
-4. OKボタンを特定し、フォームが前面にあることを確認したら、Active Accessibility でコンボボックス `cboColor`（Red / Green / Blue）を特定します。別のコントロールにフォーカスがある場合は Tab で移動し、毎回フォーカスを確認します。対象が一意に決まらない場合や、10回以内に移動できない場合は停止します。フォーカス確認後に F4 で一覧を開き、↓ → ↓ で2番目の `Green` を選び、Tab で確定します。文字キーの入力は無効です。リスト外の値を貼り付けても確定時に取り消します。フォームのタイトルに `Access UI Automation Demo - Selected: Green` と表示されたことをUI Automationで確認できた場合だけクリックします。未選択のままOKを押してもフォームは閉じません。
+4. OKボタンを特定し、フォームが前面にあることを確認したら、PowerShell の UI Automation（UIA）でコンボボックス `cboColor`（Red / Green / Blue）を特定します。別のコントロールにフォーカスがある場合は Tab で移動し、毎回 `HasKeyboardFocus` を確認します。対象が一意に決まらない場合や、10回以内に移動できない場合は停止します。フォーカス確認後に F4 で一覧を開き、↓ → ↓ で2番目の `Green` を選び、Tab で確定します。文字キーの入力は無効です。リスト外の値を貼り付けても確定時に取り消します。フォームのタイトルに `Access UI Automation Demo - Selected: Green` と表示されたことをUI Automationで確認できた場合だけクリックします。未選択のままOKを押してもフォームは閉じません。
 5. OKボタンがUIAに公開されている場合は、UIAで取得したボタン矩形の中央に実マウス入力を送ります。座標は実行時に取得し、固定値としては持ちません。
 6. UIAで候補を取得できない場合は、同じフォームをActive Accessibilityで探索し、名前が一致する押しボタンを探します。候補が一つに決まれば、その矩形の中央が対象ボタンに当たることを確認してからクリックします。どちらでも候補を取得できない場合は、タイムアウトまで再探索します。
 7. `cmdOK_Click`がモーダルフォームを閉じると`Form_Load`に制御が戻り、Accessが終了します。
@@ -65,6 +65,8 @@ Get-Content ".\scripts\target\logs\$runId\result.json" -Raw
 ## 2台の役割と配置
 
 ### 起動先PC
+
+Windows PowerShell 5.1 から起動した場合、ターゲットスクリプトは `%ProgramFiles%\PowerShell\7\pwsh.exe` があれば PowerShell 7 に処理を引き継ぎます。検証環境では 5.1 の UIA からコンボボックスを取得できなかったため、起動先には PowerShell 7 を推奨します。フォーカス判定には UIA のみを使い、対象を取得できなければキー入力を中止します。
 
 1. Microsoft Accessがインストールされ、対象ユーザーがデスクトップにサインインしていることを確認します。画面操作を行うため、画面ロック中やサインアウト中は実行できません。
 2. `C:\AccessUiaDemo`を作成し、次のファイルを配置します。
